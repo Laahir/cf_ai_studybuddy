@@ -1,90 +1,57 @@
 import { routeAgentRequest, type Schedule } from "agents";
-
-import { getSchedulePrompt } from "agents/schedule";
-
 import { AIChatAgent } from "agents/ai-chat-agent";
-import {
-  generateId,
-  streamText,
-  type StreamTextOnFinishCallback,
-  stepCountIs,
-  createUIMessageStream,
-  convertToModelMessages,
-  createUIMessageStreamResponse,
-  type ToolSet
-} from "ai";
-import { openai } from "@ai-sdk/openai";
-import { processToolCalls, cleanupMessages } from "./utils";
-import { tools, executions } from "./tools";
-// import { env } from "cloudflare:workers";
+import { generateId } from "ai";
+import { streamText } from "ai";
+import { createWorkersAI } from "workers-ai-provider";
 
-const model = openai("gpt-4o-2024-11-20");
-// Cloudflare AI Gateway
-// const openai = createOpenAI({
-//   apiKey: env.OPENAI_API_KEY,
-//   baseURL: env.GATEWAY_BASE_URL,
-// });
-
-/**
- * Chat Agent implementation that handles real-time AI chat interactions
- */
 export class Chat extends AIChatAgent<Env> {
-  /**
-   * Handles incoming chat messages and manages the response stream
-   */
-  async onChatMessage(
-    onFinish: StreamTextOnFinishCallback<ToolSet>,
-    _options?: { abortSignal?: AbortSignal }
-  ) {
-    // const mcpConnection = await this.mcp.connect(
-    //   "https://path-to-mcp-server/sse"
-    // );
+  async onChatMessage(onFinish: any) {
+    const systemPrompt = `You are a helpful and energetic Study Buddy AI.
+Your goal is to help students review for exams.
 
-    // Collect all tools, including MCP tools
-    const allTools = {
-      ...tools,
-      ...this.mcp.getAITools()
-    };
+RULES:
+1. ALWAYS ask the user what subject they are studying first.
+2. Keep your answers short, encouraging, and use emojis.
+3. If the user gets a question wrong, gently correct them.`;
 
-    const stream = createUIMessageStream({
-      execute: async ({ writer }) => {
-        // Clean up incomplete tool calls to prevent API errors
-        const cleanedMessages = cleanupMessages(this.messages);
-
-        // Process any pending tool calls from previous messages
-        // This handles human-in-the-loop confirmations for tools
-        const processedMessages = await processToolCalls({
-          messages: cleanedMessages,
-          dataStream: writer,
-          tools: allTools,
-          executions
-        });
-
-        const result = streamText({
-          system: `You are a helpful assistant that can do various tasks... 
-
-${getSchedulePrompt({ date: new Date() })}
-
-If the user asks to schedule a task, use the schedule tool to schedule the task.
-`,
-
-          messages: convertToModelMessages(processedMessages),
-          model,
-          tools: allTools,
-          // Type boundary: streamText expects specific tool types, but base class uses ToolSet
-          // This is safe because our tools satisfy ToolSet interface (verified by 'satisfies' in tools.ts)
-          onFinish: onFinish as unknown as StreamTextOnFinishCallback<
-            typeof allTools
-          >,
-          stopWhen: stepCountIs(10)
-        });
-
-        writer.merge(result.toUIMessageStream());
-      }
+    // Create Workers AI provider
+    const workersai = createWorkersAI({
+      binding: this.env.AI
     });
 
-    return createUIMessageStreamResponse({ stream });
+    const model = workersai("@cf/meta/llama-3.1-70b-instruct" as any);
+
+    try {
+      console.log("Starting AI stream...");
+      
+      // Convert messages to the correct format
+      const modelMessages = this.messages.map((m: any) => ({
+        role: m.role,
+        content: m.content || m.parts?.map((p: any) => p.text).join("") || ""
+      }));
+      
+      console.log("Messages converted:", modelMessages.length);
+      
+      const result = streamText({
+        model,
+        system: systemPrompt,
+        messages: modelMessages as any,
+        onFinish
+      });
+
+      console.log("Stream created, returning UI message stream response");
+      
+      // Return the UI message stream response - this formats it correctly for the chat UI
+      return result.toUIMessageStreamResponse();
+      
+    } catch (error) {
+      console.error("AI Error:", error);
+      return new Response("Sorry! I'm having trouble connecting. Please try again! 😅", {
+        headers: { 'Content-Type': 'text/plain' }
+      });
+    }
   }
+
   async executeTask(description: string, _task: Schedule<string>) {
     await this.saveMessages([
       ...this.messages,
@@ -100,33 +67,26 @@ If the user asks to schedule a task, use the schedule tool to schedule the task.
         metadata: {
           createdAt: new Date()
         }
-      }
+      } as any
     ]);
   }
 }
 
-/**
- * Worker entry point that routes incoming requests to the appropriate handler
- */
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext) {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     const url = new URL(request.url);
-
-    if (url.pathname === "/check-open-ai-key") {
-      const hasOpenAIKey = !!process.env.OPENAI_API_KEY;
-      return Response.json({
-        success: hasOpenAIKey
+    
+    // Handle the check-open-ai-key endpoint
+    if (url.pathname === '/check-open-ai-key') {
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { 'Content-Type': 'application/json' }
       });
     }
-    if (!process.env.OPENAI_API_KEY) {
-      console.error(
-        "OPENAI_API_KEY is not set, don't forget to set it locally in .dev.vars, and use `wrangler secret bulk .dev.vars` to upload it to production"
-      );
+    
+    const agentResponse = await routeAgentRequest(request, env);
+    if (agentResponse) {
+      return agentResponse;
     }
-    return (
-      // Route the request to our agent or return 404 if not found
-      (await routeAgentRequest(request, env)) ||
-      new Response("Not found", { status: 404 })
-    );
+    return new Response("Not found", { status: 404 });
   }
 } satisfies ExportedHandler<Env>;
